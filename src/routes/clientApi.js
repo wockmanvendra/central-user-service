@@ -2,6 +2,8 @@
 // Results are limited to the divisions and user types the client is allowed.
 //   POST /api/v1/token/introspect { token }  -> { active, user } (signature, expiry, audience and account status)
 //   GET  /api/v1/users?division_code=&usertype=&q=&active=true|false|all&limit=&offset=
+//        (each user with `roles`: the main role and extra divisions this app may use, main first;
+//         someone whose only allowed role here is an extra division is listed too)
 //   GET  /api/v1/users/:empcode              -> user with managers
 //   GET  /api/v1/users/:empcode/team         -> territories and people under them
 //   GET  /api/v1/hierarchy?division_code=    -> vw_tm_hierarchy rows (one per territory)
@@ -11,7 +13,7 @@ const db = require('../db');
 const { verifyToken } = require('../keys');
 const { requireClientKey } = require('../clients');
 const otpVault = require('../otpVault');
-const { findUser, profileOf, accessFor, teamOf, USER_COLS } = require('../users');
+const { findUser, profileOf, accessFor, rolesFor, teamOf, USER_COLS } = require('../users');
 
 const router = express.Router();
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
@@ -43,9 +45,18 @@ router.post('/token/introspect', wrap(async (req, res) => {
   res.json({ active: true, exp: payload.exp, user: await profileOf(user, roles) });
 }));
 
+/** clientScope, or an extra division ticked for this client that its rules allow. */
+function clientScopeWithExtra(client, params) {
+  const main = clientScope(client, params);
+  params.push(client.client_id);
+  let extra = `r.user_id = u.id AND $${params.length} = ANY(r.client_ids) AND r.usertype = ANY($1)`;
+  if (client.allowed_divisions.length) extra += ' AND r.division_code = ANY($2)';
+  return `((${main}) OR EXISTS (SELECT 1 FROM user_roles r WHERE ${extra}))`;
+}
+
 router.get('/users', wrap(async (req, res) => {
   const params = [];
-  const where = [clientScope(req.client, params)];
+  const where = [clientScopeWithExtra(req.client, params)];
   const { division_code: division, usertype, q, active = 'true' } = req.query;
   if (division) { params.push(division); where.push(`u.division_code = $${params.length}`); }
   if (usertype) { params.push(String(usertype).toLowerCase()); where.push(`u.usertype = $${params.length}`); }
@@ -61,7 +72,9 @@ router.get('/users', wrap(async (req, res) => {
      WHERE ${where.join(' AND ')} ORDER BY u.division_code, u.usertype, u.name LIMIT ${limit} OFFSET ${offset}`,
     params
   );
-  res.json({ total: Number(rows[0]?.total || 0), users: rows.map(({ total, ...u }) => u) });
+  const users = rows.map(({ total, ...u }) => u);
+  const roles = await rolesFor(req.client, users);
+  res.json({ total: Number(rows[0]?.total || 0), users: users.map((u) => ({ ...u, roles: roles.get(u.id) })) });
 }));
 
 async function scopedUser(req) {

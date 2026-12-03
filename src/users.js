@@ -119,6 +119,28 @@ async function accessFor(client, user) {
 }
 
 /**
+ * accessFor for a list of users in one query (the client API's user list): user id -> the roles each
+ * signs in to `client` with, main role first. Not for the admin console.
+ */
+async function rolesFor(client, users) {
+  const ids = users.map((u) => u.id);
+  const { rows } = ids.length
+    ? await db.query(
+      `SELECT r.user_id, r.usertype, r.division_code, d.division_name, r.sap_code
+         FROM user_roles r LEFT JOIN divisions d ON d.division_code = r.division_code
+        WHERE r.user_id = ANY($1) AND $2 = ANY(r.client_ids) ORDER BY r.created_at, r.usertype`,
+      [ids, client.client_id]
+    )
+    : { rows: [] };
+  const extra = new Map();
+  for (const r of rows) {
+    if (!extra.has(r.user_id)) extra.set(r.user_id, []);
+    extra.get(r.user_id).push({ key: roleKey(r), usertype: r.usertype, division_code: r.division_code, division_name: r.division_name || null, sap_code: r.sap_code, main: false });
+  }
+  return new Map(users.map((u) => [u.id, [mainRole(u), ...(extra.get(u.id) || [])].filter((r) => !roleDenied(client, r))]));
+}
+
+/**
  * The user object returned by the APIs and carried in the token. With `roles` (accessFor), the
  * top-level usertype / division / sap_code are the first of them — the main role whenever the app
  * allows it — so an app that reads only those sees one role it may serve; `roles` lists them all.
@@ -148,5 +170,5 @@ async function profileOf(user, roles) {
 
 module.exports = {
   FIELD_TYPES, STAFF_TYPES, USERTYPES, normalizeMobile, maskEmail, findUser, managersOf, teamOf, profileOf,
-  accessFor, extraRolesOf, USER_COLS,
+  accessFor, rolesFor, extraRolesOf, USER_COLS,
 };
